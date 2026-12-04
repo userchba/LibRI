@@ -23,6 +23,7 @@ void Exx<TA,Tcell,Ndim,Tdata>::set_parallel(
 	const std::array<Tatom_pos,Ndim> &latvec_in,
 	const std::array<Tcell,Ndim> &period_in)
 {
+	this->prepared_Hs = {};
 	this->mpi_comm = mpi_comm_in;
 	this->atoms_pos = atoms_pos_in;
 	this->latvec = latvec_in;
@@ -54,6 +55,7 @@ void Exx<TA,Tcell,Ndim,Tdata>::set_Cs(
 	const Tdata_real &threshold,
 	const std::string &save_name_suffix)
 {
+	this->prepared_Hs = {};
 	this->lri.set_tensors_map2(
 		Cs,
 		{Label::ab::a, Label::ab::b},
@@ -64,6 +66,7 @@ void Exx<TA,Tcell,Ndim,Tdata>::set_Cs(
 template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
 void Exx<TA,Tcell,Ndim,Tdata>::free_Cs(const std::string &save_name_suffix)
 {
+	this->prepared_Hs = {};
 	this->lri.free_tensors_map2("Cs_"+save_name_suffix);
 	this->flag_finish.Cs = false;
 }
@@ -74,6 +77,7 @@ void Exx<TA,Tcell,Ndim,Tdata>::set_Vs(
 	const Tdata_real &threshold,
 	const std::string &save_name_suffix)
 {
+	this->prepared_Hs = {};
 	this->lri.set_tensors_map2(
 		Vs,
 		{Label::ab::a0b0},
@@ -84,6 +88,7 @@ void Exx<TA,Tcell,Ndim,Tdata>::set_Vs(
 template<typename TA, typename Tcell, std::size_t Ndim, typename Tdata>
 void Exx<TA,Tcell,Ndim,Tdata>::free_Vs(const std::string &save_name_suffix)
 {
+	this->prepared_Hs = {};
 	this->lri.free_tensors_map2("Vs_"+save_name_suffix);
 	this->flag_finish.Vs = false;
 }
@@ -271,12 +276,31 @@ void Exx<TA,Tcell,Ndim,Tdata>::cal_Hs(
 
 	if(!this->flag_finish.Ds_delta)
 		this->Hs.clear();
-	this->lri.cal_loop3(
-		{Label::ab_ab::a0b0_a1b1,
-		 Label::ab_ab::a0b0_a1b2,
-		 Label::ab_ab::a0b0_a2b1,
-		 Label::ab_ab::a0b0_a2b2},
-		this->Hs);
+	if(this->prepare_Hs)
+	{
+		const std::array<std::string,2> cv{save_names_suffix[0], save_names_suffix[1]};
+		int rebuild = !this->prepared_Hs || this->prepared_for != this || this->prepared_CV != cv
+		              || this->prepared_mode != this->lri.cal_mode;
+		// Geometry setup is collective, even if only one rank copied its Exx object.
+		MPI_Allreduce(MPI_IN_PLACE, &rebuild, 1, MPI_INT, MPI_MAX, this->mpi_comm);
+		if(rebuild)
+		{
+			this->prepared_Hs = this->prepare_Hs(*this);
+			this->prepared_for = this;
+			this->prepared_CV = cv;
+			this->prepared_mode = this->lri.cal_mode;
+		}
+		this->prepared_Hs(*this);
+	}
+	else
+	{
+		this->lri.cal_loop3(
+			{Label::ab_ab::a0b0_a1b1,
+			 Label::ab_ab::a0b0_a1b2,
+			 Label::ab_ab::a0b0_a2b1,
+			 Label::ab_ab::a0b0_a2b2},
+			this->Hs);
+	}
 
 	//if()
 		this->energy = this->post_2D.cal_energy(

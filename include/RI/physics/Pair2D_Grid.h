@@ -2,6 +2,7 @@
 #pragma once
 
 #include <RI/global/Tensor.h>
+#include <RI/distribute/Divide_Atoms_Weighted.h>
 #include <mpi.h>
 
 #include <algorithm>
@@ -26,8 +27,13 @@ public:
 
     enum class AtomOrder { ById, AsGiven };
 
-    // Each atom may have an arbitrary integer ID. Distribution is cyclic over its ordinal.
-    Pair2D_Grid(MPI_Comm comm, const Atoms& atoms, AtomOrder order = AtomOrder::ById) : atoms_(atoms) {
+    Pair2D_Grid(MPI_Comm comm, const Atoms& atoms, AtomOrder order = AtomOrder::ById)
+        : Pair2D_Grid(comm, atoms, {}, order) {}
+
+    // weights[i] belongs to atoms[i]. Weights select the row/column owners;
+    // the atom order still controls panel traversal and the contraction sum.
+    Pair2D_Grid(MPI_Comm comm, const Atoms& atoms, const std::vector<std::size_t>& weights,
+                AtomOrder order = AtomOrder::ById) : atoms_(atoms) {
         MPI_Comm_rank(comm, &rank_);
         MPI_Comm_size(comm, &size_);
         int dims[2]{};
@@ -35,19 +41,28 @@ public:
         nr_ = dims[0]; nc_ = dims[1];
         r_ = rank_ / nc_; c_ = rank_ % nc_;
         if (order == AtomOrder::ById) std::sort(atoms_.begin(), atoms_.end());
-        check_collective(comm, atoms_.size() > INT_MAX, "Pair2D atom count exceeds the supported MPI count");
-        int root_count = static_cast<int>(atoms_.size());
-        MPI_Bcast(&root_count, 1, MPI_INT, 0, comm);
-        Atoms root_atoms(root_count);
+        check_collective(comm, atoms_.size() > INT_MAX || (!weights.empty() && weights.size() != atoms.size()),
+                         "Invalid Pair2D atom or weight count");
+        int root_config[2] = {static_cast<int>(atoms_.size()), !weights.empty()};
+        MPI_Bcast(root_config, 2, MPI_INT, 0, comm);
+        Atoms root_atoms(root_config[0]);
         if (rank_ == 0) root_atoms = atoms_;
-        MPI_Bcast(root_atoms.data(), root_count, MPI_INT, 0, comm);
-        for (std::size_t i = 0; i < atoms_.size(); ++i) {
-            index_.emplace(atoms_[i], i);
-            if (static_cast<int>(i % nr_) == r_) rows_.push_back(atoms_[i]);
-            if (static_cast<int>(i % nc_) == c_) cols_.push_back(atoms_[i]);
+        MPI_Bcast(root_atoms.data(), root_config[0], MPI_INT, 0, comm);
+        for (std::size_t i = 0; i < atoms_.size(); ++i) index_.emplace(atoms_[i], i);
+        check_collective(comm, atoms_ != root_atoms || root_config[1] != !weights.empty() ||
+                         index_.size() != atoms_.size(),
+                         "Inconsistent Pair2D distribution mode or atom identifiers");
+        std::vector<std::size_t> ordered_weights(weights.size());
+        if (!weights.empty()) {
+            for (std::size_t i = 0; i < atoms.size(); ++i) ordered_weights[index_.at(atoms[i])] = weights[i];
+            std::vector<unsigned long long> root_weights(weights.size());
+            if (rank_ == 0) std::copy(ordered_weights.begin(), ordered_weights.end(), root_weights.begin());
+            MPI_Bcast(root_weights.data(), root_config[0], MPI_UNSIGNED_LONG_LONG, 0, comm);
+            check_collective(comm, !std::equal(ordered_weights.begin(), ordered_weights.end(), root_weights.begin()),
+                             "Inconsistent Pair2D atom weights");
         }
-        check_collective(comm, atoms_ != root_atoms || index_.size() != atoms_.size(),
-                         "Inconsistent or duplicate Pair2D atom identifiers");
+        row_partition_.init(atoms_, ordered_weights, nr_, r_);
+        col_partition_.init(atoms_, ordered_weights, nc_, c_);
         MPI_Comm_dup(comm, &comm_); // isolate the ring packet tags from the caller
         MPI_Comm_split(comm_, r_, c_, &row_);
         MPI_Comm_split(comm_, c_, r_, &col_);
@@ -67,10 +82,11 @@ public:
     int myrow() const { return r_; }
     int mycol() const { return c_; }
     const Atoms& atoms() const { return atoms_; }
-    const Atoms& row_atoms() const { return rows_; }
-    const Atoms& col_atoms() const { return cols_; }
+    const Atoms& row_atoms() const { return row_partition_.local_atoms; }
+    const Atoms& col_atoms() const { return col_partition_.local_atoms; }
+    bool weighted() const { return !row_partition_.owners.empty(); }
     int owner(int i, int j) const {
-        return static_cast<int>(index_.at(i) % nr_) * nc_ + static_cast<int>(index_.at(j) % nc_);
+        return row_partition_.owner(index_.at(i)) * nc_ + col_partition_.owner(index_.at(j));
     }
 
     // Period one folds every translation into cell zero. Sum contributions before the
@@ -106,6 +122,21 @@ public:
         return exchange(comm_, outgoing);
     }
 
+    // Move already screened, uniquely owned atom pairs to this grid. This keeps
+    // zero-valued tiles and does not repeat the native-map norm screening.
+    Map redistribute(const Map& screened) const {
+        bool invalid = false;
+        for (const auto& entry : screened) {
+            const auto& key = entry.first;
+            if (!index_.count(key.first) || !index_.count(key.second) || !valid(entry.second)) {
+                invalid = true;
+                break;
+            }
+        }
+        check_collective(comm_, invalid, "Invalid screened tile in Pair2D redistribution");
+        return to_owners(screened);
+    }
+
     // Row: local first-axis ownership, identical requests on each row. Column: the dual.
     // *Shared: the same request within that group, but either index may use the opposite
     // ownership axis. Route the sparse tile along the other subgroup before sharing it.
@@ -139,9 +170,10 @@ public:
         if (!row && scope != Scope::Column)
             throw std::invalid_argument("Expected a natural row or column panel");
         const int participants = row ? nc_ : nr_;
-        const int root = static_cast<int>(index_.at(k) % participants);
+        const auto ordinal = index_.at(k);
+        const int root = row ? col_partition_.owner(ordinal) : row_partition_.owner(ordinal);
         const int coord = row ? c_ : r_;
-        const auto& axis = row ? rows_ : cols_;
+        const auto& axis = row ? row_atoms() : col_atoms();
         if (coord == root) pack_on_owner(axis);
         if (participants == 1) return;
         if (coord != root) out.offsets.resize(axis.size()+1);
@@ -159,7 +191,7 @@ public:
         const bool shared = scope == Scope::RowShared || scope == Scope::ColumnShared;
         if (!row && scope != Scope::Column && scope != Scope::ColumnShared)
             throw std::invalid_argument("Invalid scope for an atom strip");
-        const auto& axis = row ? rows_ : cols_;
+        const auto& axis = row ? row_atoms() : col_atoms();
         const bool k_first = scope == Scope::Column || scope == Scope::RowShared;
         if (!shared) {
             natural_panel(k,scope,out,[&](const Atoms& atoms) {
@@ -175,7 +207,6 @@ public:
             return;
         }
 
-        const int ord = static_cast<int>(index_.at(k));
         const MPI_Comm group = row ? row_ : col_;
         const int coord = row ? c_ : r_;
         // Natural strips have a single owner within each process row/column.
@@ -184,9 +215,10 @@ public:
         const int root = row ? r_ : c_;
         const MPI_Comm cross = row ? col_ : row_;
         const int cross_coord = row ? r_ : c_;
-        const int src = ord % nr_, dst = coord;
+        // On a square grid the common weights give identical row and column groups.
+        const int src = row_partition_.owner(index_.at(k)), dst = coord;
         if (cross_coord == src)
-            pack_strip(owned, row ? cols_ : rows_, k, k_first, swap01, aux_last, out);
+            pack_strip(owned, row ? col_atoms() : row_atoms(), k, k_first, swap01, aux_last, out);
         if (src != dst && (cross_coord == src || cross_coord == dst)) {
             const bool sending = cross_coord == src;
             if (!sending) out.offsets.resize(axis.size()+1);
@@ -215,7 +247,33 @@ private:
     using Size = unsigned long long;
     MPI_Comm comm_, row_, col_;
     int rank_,size_,nr_,nc_,r_,c_;
-    Atoms atoms_,rows_,cols_;
+    struct AtomPartition {
+        int groups;
+        Atoms local_atoms;
+        std::vector<std::size_t> owners;
+
+        int owner(std::size_t i) const { return static_cast<int>(owners.empty() ? i % groups : owners[i]); }
+
+        void init(const Atoms& atoms, const std::vector<std::size_t>& weights, int count, int coord) {
+            groups = count;
+            if (!weights.empty()) {
+                owners = Divide_Atoms_Weighted::assign_owners_weighted(count, weights);
+                // LPT uses size_t loads. Detect wrapping even for synthetic input weights.
+                std::vector<std::size_t> loads(count);
+                for (std::size_t i = 0; i < weights.size(); ++i) {
+                    auto& load = loads[owners[i]];
+                    if (weights[i] > std::numeric_limits<std::size_t>::max() - load)
+                        throw std::overflow_error("Pair2D axis weight sum exceeds size_t");
+                    load += weights[i];
+                }
+            }
+            for (std::size_t i = 0; i < atoms.size(); ++i) {
+                if (owner(i) == coord) local_atoms.push_back(atoms[i]);
+            }
+        }
+    };
+    Atoms atoms_;
+    AtomPartition row_partition_, col_partition_;
     std::map<int,std::size_t> index_;
 
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "Loop3_Product2D.h"
+#include "Pair2D_Weights.h"
 #include "Pair2D_Chi0.h"
 #include <RI/ri/Label_Tools.h>
 #include <climits>
@@ -141,6 +142,9 @@ inline void validate_options(MPI_Comm comm, int block_width, bool gpu) {
 
 // Collective, unrestricted real Gamma contraction. Inputs are owner shards
 // (use Grid::distribute for native additive maps). Link order is links(label).
+// For weighted atom pairs, construct g with pair2d_basis_weights before distributing
+// the fields, or use pair2d_connectivity_weights on screened shards and redistribute
+// them to the new grid once. Keep this grid and its input shards across contractions.
 // Returns the owner shard of one label in its natural free-index orientation.
 class Contractions {
     const Grid& grid;

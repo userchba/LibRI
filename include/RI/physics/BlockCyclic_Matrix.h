@@ -25,6 +25,7 @@ namespace BlockCyclic {
 class Layout {
 public:
     Layout(const Pair2D_Grid& grid, int block) : grid_(grid), block_(block) {
+        if (grid.weighted()) throw std::invalid_argument("Weighted ownership requires the atom-pair layout");
         int lo = 0, hi = 0;
         MPI_Allreduce(&block, &lo, 1, MPI_INT, MPI_MIN, comm());
         MPI_Allreduce(&block, &hi, 1, MPI_INT, MPI_MAX, comm());

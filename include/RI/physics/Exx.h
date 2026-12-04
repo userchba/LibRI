@@ -12,6 +12,7 @@
 
 #include <mpi.h>
 #include <array>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -72,6 +73,15 @@ public:
 		const Tdata_real &threshold,
 		const std::string &save_name_suffix="");
 
+	// An optional contraction supplies H(D) in the native map, including an
+	// additive update for delta D. Energy postprocessing stays common.
+	using Hs_Contraction = std::function<void(Exx&)>;
+	void set_Hs_contraction(std::function<Hs_Contraction(const Exx&)> prepare)
+	{
+		this->prepared_Hs = {};
+		this->prepare_Hs = std::move(prepare);
+	}
+
 	void cal_Hs(
 		const std::array<std::string,3> &save_names_suffix={"","",""});		// "Cs","Vs","Ds"
 	void cal_force(
@@ -122,6 +132,14 @@ public:
 	};
 	Flag_Save_Result flag_save_result;
 
+private:
+	std::function<Hs_Contraction(const Exx&)> prepare_Hs;
+	Hs_Contraction prepared_Hs;
+	const Exx* prepared_for = nullptr;
+	std::array<std::string,2> prepared_CV;
+	LRI_Cal_Mode prepared_mode = LRI_Cal_Mode::CPU;
+
+public:
 	MPI_Comm mpi_comm;
 	std::map<TA,Tatom_pos> atoms_pos;
 	std::array<Tatom_pos,Ndim> latvec;

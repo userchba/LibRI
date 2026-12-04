@@ -18,11 +18,16 @@ int main(int argc,char** argv) {
     if (provided<MPI_THREAD_MULTIPLE) MPI_Abort(MPI_COMM_WORLD,3);
     try {
         if (argc<5) throw std::invalid_argument("METHOD ATOMS BASIS REPEATS [dump-prefix]");
-        const std::string method=argv[1];
+        std::string method=argv[1];
+        const bool gpu = method.size() >= 4 && method.compare(method.size()-4,4,"-gpu") == 0;
+        if (gpu) method.resize(method.size()-4);
+        if (method != "pair" && method != "block" && method != "basis" && method != "connectivity"
+            && (method != "original" || gpu)) throw std::invalid_argument("unknown layout");
         int count=std::stoi(argv[2]),scale=std::stoi(argv[3]),repeat=std::stoi(argv[4]);
         int rank,nproc; MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&nproc);
         Atoms atoms(count); std::iota(atoms.begin(),atoms.end(),0);
         Grid grid(MPI_COMM_WORLD,atoms);
+        std::unique_ptr<Grid> weighted_grid;
         Dims l,r;
         std::map<int,std::array<double,3>> positions;
         for (int i:atoms) {
@@ -41,13 +46,14 @@ int main(int argc,char** argv) {
         MPI_Barrier(grid.comm()); const auto begin=MPI_Wtime();
         if (original) {
             reference.set_parallel(grid.comm(),positions,lattice,{1,1,1},labels);
-        } else {
-            const bool block = method == "block" || method == "block-gpu";
-            const bool gpu = method == "pair-gpu" || method == "block-gpu";
-            if (!block && method != "pair" && method != "pair-gpu")
-                throw std::invalid_argument("unknown layout");
-            candidate = std::make_unique<Contractions>(grid, l, r, block ? 32 : 0, gpu);
         }
+        // The representative product is C * G of a0b0_a2b2. Basis weights are
+        // already available before the native input is screened and distributed.
+        if (method == "basis") {
+            const auto compound = Loop3::detail::compound(l[0], l[1]);
+            weighted_grid = std::make_unique<Grid>(grid.comm(), atoms, pair2d_basis_weights(atoms, compound, r[2]));
+        }
+        const Grid& input_grid = weighted_grid ? *weighted_grid : grid;
         for (auto field:Label::array_ab) {
             Native local;
             for (int i:atoms) for (int j:atoms) {
@@ -67,8 +73,17 @@ int main(int argc,char** argv) {
                 local[i][{j,{0,0,0}}]=std::move(tile);
             }
             if (original) reference.set_tensors_map2(local,{field});
-            else fields[field]=grid.distribute(local,0.);
+            else fields[field]=input_grid.distribute(local,0.);
         }
+        if (method == "connectivity") {
+            const auto compound = Loop3::detail::compound(l[0], l[1]);
+            const auto weights = pair2d_connectivity_weights(grid, fields.at(Link::a), false,
+                fields.at(Link::a2b2), false, compound, l[2], r[2]);
+            weighted_grid = std::make_unique<Grid>(grid.comm(),grid.atoms(),weights);
+            for (auto& field : fields) field.second = weighted_grid->redistribute(field.second);
+        }
+        const Grid& output_grid = weighted_grid ? *weighted_grid : grid;
+        if (!original) candidate = std::make_unique<Contractions>(output_grid,l,r,method == "block" ? 32 : 0,gpu);
         MPI_Barrier(grid.comm()); const double setup=MPI_Wtime()-begin;
         if (rank==0) std::cout<<"SETUP "<<setup<<std::endl;
         for (int rep=0;rep<repeat;++rep) {
@@ -91,7 +106,7 @@ int main(int argc,char** argv) {
                 }
                 for (auto& item:owned) {
                     int hdr[4]={item.first.first,item.first.second,int(item.second.shape[0]),int(item.second.shape[1])};
-                    if (!original && grid.owner(hdr[0], hdr[1]) != rank)
+                    if (!original && output_grid.owner(hdr[0], hdr[1]) != rank)
                         throw std::runtime_error("Loop3 output tile has the wrong owner");
                     if (stream.is_open()) stream.write(reinterpret_cast<char*>(hdr),sizeof(hdr));
                     const auto& data=*item.second.data;
